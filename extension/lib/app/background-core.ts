@@ -2,7 +2,7 @@ import { browser } from 'wxt/browser'
 import { batch } from '@legendapp/state'
 import { auth$ } from '@/states/auth'
 import { blocklist$ } from '@/states/blocklist'
-import { bookmarks$ } from '@/states/bookmarks'
+import { bookmarks$, sanitizeBookmarks } from '@/states/bookmarks'
 import { feeds$ } from '@/states/feeds'
 import { folders$ } from '@/states/folders'
 import { settings$ } from '@/states/settings'
@@ -130,7 +130,9 @@ export async function handle(message: RequestMessage): Promise<unknown> {
       return snapshot()
     case 'set-bookmarks':
       bookmarks$.assign({
-        bookmarks: message.bookmarks.items,
+        // An extension page sends this; like stored state, it is read as input
+        // rather than trusted, so an entry the app cannot open is not persisted.
+        bookmarks: sanitizeBookmarks(message.bookmarks?.items),
         updatedAt: new Date(message.bookmarks.updatedAt),
       })
       return snapshot()

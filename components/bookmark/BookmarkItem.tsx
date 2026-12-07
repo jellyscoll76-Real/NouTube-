@@ -10,6 +10,7 @@ import { NouMenu } from '../menu/NouMenu'
 import { t } from 'i18next'
 import { MaterialButton } from '../button/IconButtons'
 import { share } from '@/lib/share'
+import { getBookmarkUrl } from '@/lib/bookmark-url'
 import { RetryImage } from '../image/RetryImage'
 import MaterialIcons from '@react-native-vector-icons/material-icons'
 import { useTwColor } from '@/lib/theme'
@@ -32,7 +33,10 @@ export const BookmarkItem: React.FC<{ bookmark: Bookmark }> = memo(({ bookmark }
   const colorScheme = useColorScheme()
   const isDark = colorScheme !== 'light'
   const onPress = () => {
-    updateUrl(bookmark.url)
+    // An entry stored before its url was checked is refused here as well.
+    const url = getBookmarkUrl(bookmark)
+    if (!url) return
+    updateUrl(url)
     ui$.assign({ libraryModalOpen: false })
   }
 
@@ -68,7 +72,9 @@ export const BookmarkItem: React.FC<{ bookmark: Bookmark }> = memo(({ bookmark }
                     label: t('menus.openInNewTab'),
                     icon: <MaterialIcons name="open-in-new" size={18} color={isDark ? tw('zinc-300') : tw('slate-600')} />,
                     handler: () => {
-                      tabs$.openTab(bookmark.url)
+                      const url = getBookmarkUrl(bookmark)
+                      if (!url) return
+                      tabs$.openTab(url)
                       ui$.assign({ libraryModalOpen: false })
                     },
                   },

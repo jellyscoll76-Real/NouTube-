@@ -10,6 +10,7 @@ function run(mode: string) {
   return JSON.parse(result.stdout.toString().trim().split('\n').at(-1)!) as {
     error: string
     progress: { done: boolean; error?: boolean; line: string; filePath?: string }[]
+    refusals: Record<string, string>
   }
 }
 
@@ -36,5 +37,18 @@ describe('desktop download lifecycle', () => {
     expect(result.error).toBe('yt-dlp exited with code 1')
     expect(result.progress.at(-1)).toMatchObject({ done: true, error: true })
     expect(result.progress.at(-1)!.line).toContain('Requested format is not available')
+  })
+
+  it('refuses untrusted senders and renderer-supplied values it cannot pass on', () => {
+    const { refusals } = run('success')
+    expect(refusals.otherSender).toContain('untrusted sender')
+    expect(refusals.feedHost).toContain('Blocked feed request')
+    expect(refusals.feedScheme).toContain('Blocked feed request')
+    expect(refusals.downloadHost).toContain('Blocked yt-dlp target')
+    expect(refusals.formatFlag).toContain('Blocked yt-dlp format selector')
+    expect(refusals.relativeDir).toContain('Invalid download folder')
+    // A filesystem root is not a download folder (F1).
+    expect(refusals.rootDir).toContain('Invalid download folder')
+    expect(refusals.unknownMethod).toContain('Unknown main channel method')
   })
 })

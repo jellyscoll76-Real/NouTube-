@@ -14,6 +14,7 @@ import { share } from '@/lib/share'
 import { MaterialButton } from '../button/IconButtons'
 import { NouMenu } from '../menu/NouMenu'
 import { isIos, isWeb, nIf } from '@/lib/utils'
+import { getBookmarkUrl } from '@/lib/bookmark-url'
 import { t } from 'i18next'
 import { RetryImage } from '../image/RetryImage'
 import MaterialIcons from '@react-native-vector-icons/material-icons'
@@ -42,7 +43,9 @@ export const FeedItem: React.FC<{
   const thumbnail = bookmark.json.thumbnail || (isPost ? undefined : getThumbnail(bookmark.url))
 
   const onPress = () => {
-    updateUrl(bookmark.url)
+    const url = getBookmarkUrl(bookmark)
+    if (!url) return
+    updateUrl(url)
     ui$.assign({ feedModalOpen: false })
   }
 

@@ -37,8 +37,9 @@ const interfaces = {
     navigateHistory(webview, direction)
   },
   star: (url: string, title?: string) => {
-    bookmarks$.addBookmark(newBookmark({ url, title }))
-    showToast(`Saved to bookmarks`)
+    if (bookmarks$.addBookmark(newBookmark({ url, title }))) {
+      showToast(`Saved to bookmarks`)
+    }
   },
   updateDownloaded: (version: string) => {
     showConfirm(t('update.downloadedTitle'), t('update.downloadedHint', { version }), () => {

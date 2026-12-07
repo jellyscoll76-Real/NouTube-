@@ -5,7 +5,7 @@ import { tabs$, type Tab } from '@/states/tabs'
 import { queue$ } from '@/states/queue'
 import { settings$ } from '@/states/settings'
 import { watchLoadUrl } from '@/lib/watch-load-url'
-import { bookmarks$, newBookmark } from '@/states/bookmarks'
+import { bookmarks$, newPageBookmark } from '@/states/bookmarks'
 import { createLogger } from '@/lib/log'
 import { EmbedVideoModal } from '@/components/modal/EmbedVideoModal'
 import NouTubeViewModule, { NouTubeView } from '@/modules/nou-tube-view'
@@ -43,6 +43,9 @@ import { blocklist$, getBlocklistSnapshot } from '@/states/blocklist'
 import { addSystemCaptionStyleListener, getSystemCaptionStyle } from '@/lib/system-captions'
 import { addSystemDesktopModeListener, getSystemDesktopMode } from '@/lib/desktop-mode'
 import { addPictureInPictureListener } from '@/lib/picture-in-picture'
+import { classifyPageNavigation } from '@/lib/page-navigation'
+import { isBookmarkPayload } from '@/lib/bookmark-url'
+import { openBrowser } from '@/lib/open-browser'
 import { useDesktopMode } from '@/lib/hooks/useDesktopMode'
 import { SettingsModal } from '../modal/SettingsModal'
 import { PlayerFrame } from './PlayerFrame'
@@ -739,13 +742,24 @@ export const MainPageContent: React.FC<{ contentJs: string }> = ({ contentJs }) 
             openInPlayer(data.url)
           }
           break
-        case 'open-page':
+        case 'open-page': {
           // A link out of the video -- a channel, a playlist, search. The
           // browsing webview takes over and the player keeps playing behind it.
-          if (typeof data?.url === 'string' && data.url) {
-            openInBrowse(data.url)
+          // The page is remote content, so the destination is classified first:
+          // pages the app shows itself stay inside it, other http(s) links go to
+          // the system browser (the app's existing external-link policy), and
+          // anything else -- custom schemes, malformed values -- is dropped
+          // rather than browsed inside the app's own chrome.
+          const destination = classifyPageNavigation(data?.url)
+          if (destination.kind === 'browse') {
+            openInBrowse(destination.url)
+          } else if (destination.kind === 'external') {
+            void openBrowser(destination.url).catch((err) => {
+              console.error('failed to open external link', err)
+            })
           }
           break
+        }
         case 'onload':
           const webview = (source === 'player' ? playerRef.current : nativeRef.current) || ui$.webview.get()
           if (!isWeb) {
@@ -762,12 +776,17 @@ export const MainPageContent: React.FC<{ contentJs: string }> = ({ contentJs }) 
           }
           break
         case 'add-queue':
-          queue$.addBookmark(data)
-          showToast(`Added to queue`)
+          // The page is remote content: only the url and title it shows are
+          // read from the payload (see `newPageBookmark`), a page url this app
+          // cannot open is dropped, and the toast follows what actually happened.
+          if (isBookmarkPayload(data) && queue$.addBookmark(newPageBookmark(data))) {
+            showToast(`Added to queue`)
+          }
           break
         case 'star':
-          bookmarks$.addBookmark(newBookmark(data))
-          showToast(`Saved to bookmarks`)
+          if (isBookmarkPayload(data) && bookmarks$.addBookmark(newPageBookmark(data))) {
+            showToast(`Saved to bookmarks`)
+          }
           break
         case 'progress': {
           // Straight from the page, so nothing here is trusted: a missing

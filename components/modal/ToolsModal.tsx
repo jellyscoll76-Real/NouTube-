@@ -388,7 +388,12 @@ export const ToolsModal = () => {
                         )}
                         {nIf(!!d.savedPath && !isAndroid && !isIos,
                           <Pressable
-                            onPress={() => mainClient.openFolder(d.savedPath)}
+                            onPress={() => {
+                              // The main process refuses paths it did not produce, so this can reject.
+                              Promise.resolve(mainClient.openFolder(d.savedPath)).catch((err: any) => {
+                                console.error('failed to open folder', err)
+                              })
+                            }}
                             className="bg-zinc-200 dark:bg-zinc-800 px-3 py-1.5 rounded-lg active:bg-zinc-300 dark:active:bg-zinc-700"
                           >
                             <NouText className="text-xs font-semibold text-zinc-700 dark:text-zinc-300">

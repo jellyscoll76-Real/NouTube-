@@ -1,5 +1,5 @@
 import { syncState, when } from '@legendapp/state'
-import { Bookmark, bookmarks$ } from '@/states/bookmarks'
+import { Bookmark, bookmarks$, sanitizeBookmarks } from '@/states/bookmarks'
 import { RowSyncMeta, syncMeta$ } from '@/states/sync-meta'
 import { RowSyncer } from './base'
 
@@ -54,7 +54,17 @@ class BookmarksSyncer extends RowSyncer<Bookmark> {
   }
 
   setRows(rows: Bookmark[]) {
-    bookmarks$.assign({ bookmarks: rows, updatedAt: new Date() })
+    // The server holds another device's copy of the library, written by a
+    // client that may be older, broken or hostile. A row that is not a page
+    // this app can open, or whose shape would break a render, stops here: it is
+    // never persisted, exported, nor pushed back to the other devices (the push
+    // side only ever sends what `getRows` reads back from this store).
+    const bookmarks = sanitizeBookmarks(rows)
+    const dropped = rows.length - bookmarks.length
+    if (dropped > 0) {
+      console.warn(`[sync] dropped ${dropped} bookmark row(s) that this app cannot open`)
+    }
+    bookmarks$.assign({ bookmarks, updatedAt: new Date() })
   }
 
   override fold(rows: Bookmark[], synced: (id: string) => boolean) {

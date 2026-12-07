@@ -1,7 +1,7 @@
 import { batch } from '@legendapp/state'
 import { auth$ } from '@/states/auth'
 import { blocklist$, getBlocklistSnapshot } from '@/states/blocklist'
-import { bookmarks$ } from '@/states/bookmarks'
+import { bookmarks$, sanitizeBookmarks } from '@/states/bookmarks'
 import { feeds$ } from '@/states/feeds'
 import { folders$ } from '@/states/folders'
 import { getSettingsSnapshot, settings$ } from '@/states/settings'
@@ -19,6 +19,13 @@ import { loadStoredState, saveStoredState, type StoredState } from './store'
 
 const reviveDate = (value: unknown) => (value instanceof Date ? value : new Date((value as string) || 0))
 
+// A stored collection written by an older build may be missing entirely, or hold
+// something that is not a bookmark at all: both are read, never assumed.
+const storedItems = (value: unknown): Bookmark[] =>
+  (Array.isArray(value) ? value : []).filter(
+    (x): x is Bookmark => Boolean(x) && typeof x === 'object' && !Array.isArray(x),
+  )
+
 const reviveBookmark = (bookmark: Bookmark): Bookmark => ({
   ...bookmark,
   created_at: reviveDate(bookmark.created_at),
@@ -33,8 +40,11 @@ export async function hydrateAppState() {
     blocklist$.assign(stored.blocklist)
     userStyles$.assign(stored.userStyles)
     bookmarks$.assign({
-      bookmarks: stored.bookmarks.items.map(reviveBookmark),
-      updatedAt: reviveDate(stored.bookmarks.updatedAt),
+      // Extension storage is written by every version of this extension that
+      // ran before: an item that is not a page this app can open, or whose shape
+      // would break the library, is left out rather than loaded as a bookmark.
+      bookmarks: sanitizeBookmarks(storedItems(stored.bookmarks?.items).map(reviveBookmark)),
+      updatedAt: reviveDate(stored.bookmarks?.updatedAt),
     })
     folders$.assign({
       folders: stored.folders.items.map((folder) => ({

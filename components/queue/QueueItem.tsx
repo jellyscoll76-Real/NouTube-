@@ -13,6 +13,7 @@ import { MaterialButton } from '../button/IconButtons'
 import { t } from 'i18next'
 import { share } from '@/lib/share'
 import { RetryImage } from '../image/RetryImage'
+import { getBookmarkUrl } from '@/lib/bookmark-url'
 import { useTwColor } from '@/lib/theme'
 
 const blurhash =
@@ -29,7 +30,9 @@ export const QueueItem: React.FC<{ bookmark: Bookmark; playing: boolean; index: 
   const isDark = colorScheme !== 'light'
   const iconColor = isDark ? tw('zinc-300') : tw('slate-600')
   const onPress = () => {
-    updateUrl(bookmark.url)
+    const url = getBookmarkUrl(bookmark)
+    if (!url) return
+    updateUrl(url)
   }
 
   return (

@@ -10,8 +10,12 @@ const finished = new Promise<void>((resolve) => { finish = resolve })
 const spawn = childProcess.spawn
 
 mock.module('electron', () => ({
-  app: {}, BrowserWindow: class {}, safeStorage: {}, net: {}, session: {}, shell: {}, dialog: {},
+  app: { getPath: () => '/tmp' }, BrowserWindow: class {}, safeStorage: {}, net: {}, session: {}, shell: {}, dialog: {},
   ipcMain: { handle(_channel: string, handler: typeof invoke) { invoke = handler } },
+}))
+// The main channel only answers the app renderer (webContents id 1 below).
+mock.module('main/lib/main-window.js', () => ({
+  mainWindow: { isDestroyed: () => false, webContents: { id: 1 } },
 }))
 mock.module('main/lib/intercept.js', () => ({
   setInterceptionBlockAds() {}, setInterceptionBlocklist() {}, toggleInterception() {},
@@ -54,9 +58,30 @@ const { initMainChannel } = await import('../desktop/src/main/ipc/main')
 initMainChannel()
 let error = ''
 try {
-  await invoke!(null, 'downloadVideo', 'https://www.youtube.com/watch?v=abcdefghijk', 'bestaudio', '/tmp', false)
+  await invoke!({ sender: { id: 1 } }, 'downloadVideo', 'https://www.youtube.com/watch?v=abcdefghijk', 'bestaudio', '/tmp', false)
 } catch (e) {
   error = (e as Error).message
 }
 if (mode !== 'setup') await finished
-console.log(JSON.stringify({ error, progress }))
+
+// Values the renderer is not allowed to send, and a caller that is not the app
+// renderer, are refused before any process or network work happens.
+async function refusal(senderId: number, name: string, ...args: unknown[]) {
+  try {
+    await invoke!({ sender: { id: senderId } }, name, ...args)
+    return ''
+  } catch (e) {
+    return (e as Error).message
+  }
+}
+const refusals = {
+  otherSender: await refusal(2, 'fetchFeed', 'https://www.youtube.com/feeds/videos.xml'),
+  feedHost: await refusal(1, 'fetchFeed', 'https://evil.example/feeds/videos.xml'),
+  feedScheme: await refusal(1, 'fetchFeed', 'file:///etc/passwd'),
+  downloadHost: await refusal(1, 'downloadVideo', 'file:///etc/passwd', 'bestaudio', '/tmp', false),
+  formatFlag: await refusal(1, 'downloadVideo', 'https://www.youtube.com/watch?v=abcdefghijk', '--exec=id', '/tmp'),
+  relativeDir: await refusal(1, 'downloadVideo', 'https://www.youtube.com/watch?v=abcdefghijk', 'bestaudio', 'tmp'),
+  rootDir: await refusal(1, 'downloadVideo', 'https://www.youtube.com/watch?v=abcdefghijk', 'bestaudio', '/'),
+  unknownMethod: await refusal(1, 'notARealMethod'),
+}
+console.log(JSON.stringify({ error, progress, refusals }))

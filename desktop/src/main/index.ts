@@ -8,6 +8,7 @@ import { genDesktopFile } from './lib/linux'
 import { interceptHttpRequest } from './lib/intercept'
 import { checkForUpdateOnStart } from './lib/auto-update'
 import { initMainChannel } from './ipc/main'
+import { APP_RENDERER_ARG } from './ipc/constants'
 import contextMenu from 'electron-context-menu'
 import { getUserAgent } from '@/lib/useragent'
 import { isSupportedUrl, normalizeSupportedUrl } from '@/lib/supported-url'
@@ -43,6 +44,11 @@ function createWindow(): void {
       preload: join(__dirname, '../preload/index.js'),
       sandbox: false,
       webviewTag: true,
+      contextIsolation: true,
+      nodeIntegration: false,
+      // Only this renderer gets the full IPC bridge from the preload; the
+      // <webview> guests below are told apart by the absence of this flag.
+      additionalArguments: [APP_RENDERER_ARG],
     },
   })
   setMainWindow(mainWindow)
@@ -79,6 +85,13 @@ function createWindow(): void {
   mainWindow.webContents.on('will-attach-webview', (_, webPreferences) => {
     webPreferences.sandbox = false
     webPreferences.preload = join(__dirname, '../preload/index.js')
+    // The guest loads a remote page, so it keeps context isolation and gets a
+    // preload that only exposes ipcRenderer.sendToHost (see preload/index.ts).
+    webPreferences.contextIsolation = true
+    webPreferences.nodeIntegration = false
+    // additionalArguments are inherited from the embedder; drop the flag so the
+    // guest can never be mistaken for the app renderer.
+    webPreferences.additionalArguments = []
   })
 
   const getContextMenuOptions = (
