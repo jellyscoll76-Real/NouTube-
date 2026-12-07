@@ -56,6 +56,18 @@ jobs:
         env:
           BUILD_TOOLS_VERSION: ${{ env.BUILD_TOOL_VERSION }}
 
+      # The APKs the step above signed, one per ABI (arm64-v8a included), kept
+      # as a workflow artifact: still signed by the same release key, but
+      # downloadable without publishing a release. `*-signed.apk` matches only
+      # what was signed, not the unsigned inputs left beside them.
+      - name: upload signed apk
+        uses: actions/upload-artifact@v4
+        with:
+          name: noutube-full-release-signed-${{ env.VERSION_CODE }}
+          path: android/app/build/outputs/apk/full/release/*-signed.apk
+          if-no-files-found: error
+          retention-days: 14
+
       - name: rename apk
         run: |
           sudo apt-get update && sudo apt-get install -y rename
