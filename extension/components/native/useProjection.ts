@@ -2,7 +2,7 @@ import { batch } from '@legendapp/state'
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { auth$ } from '@/states/auth'
 import { blocklist$, getBlocklistSnapshot } from '@/states/blocklist'
-import { bookmarks$ } from '@/states/bookmarks'
+import { bookmarks$, sanitizeBookmarks } from '@/states/bookmarks'
 import { feeds$ } from '@/states/feeds'
 import { folders$ } from '@/states/folders'
 import { getSettingsSnapshot, settings$ } from '@/states/settings'
@@ -38,7 +38,7 @@ export function useProjection(snapshot: AppSnapshot | undefined, onError: (messa
       blocklist$.assign(snapshot.blocklist)
       userStyles$.assign(snapshot.userStyles)
       bookmarks$.assign({
-        bookmarks: reviveItems(snapshot.bookmarks.items),
+        bookmarks: sanitizeBookmarks(reviveItems(snapshot.bookmarks.items)),
         updatedAt: reviveDate(snapshot.bookmarks.updatedAt),
       })
       folders$.assign({

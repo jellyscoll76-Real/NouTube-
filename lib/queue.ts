@@ -2,6 +2,7 @@ import { ui$ } from '@/states/ui'
 import { settings$ } from '@/states/settings'
 import { getVideoId } from './page'
 import { queue$ } from '@/states/queue'
+import { isAllowedBookmarkUrl } from './bookmark-url'
 import { useValue } from '@legendapp/state/react'
 
 export function usePlayingQueueIndex() {
@@ -36,7 +37,9 @@ export function getNextQueueUrl(
   pageUrl: string,
   { resumeUnrelated = true, ytMusic = isYTMusicUrl(pageUrl) } = {},
 ): string | undefined {
-  const bookmarks = queue$.bookmarks.get()
+  // Entries persisted (or synced in) before their url was checked are skipped
+  // rather than handed to a navigation function.
+  const bookmarks = queue$.bookmarks.get().filter((x) => isAllowedBookmarkUrl(x?.url))
   const videoId = getVideoId(pageUrl)
   if (!videoId || !bookmarks.length) return
 

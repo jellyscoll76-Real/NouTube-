@@ -15,9 +15,161 @@ import {
 } from 'main/lib/discord.js'
 import { setTaskbarControls } from 'main/lib/thumbar.js'
 import { ipcMain, session, app, shell, dialog, net } from 'electron'
-import { spawn, exec } from 'child_process'
+import { spawn } from 'child_process'
+import { realpathSync } from 'fs'
 import fs from 'fs/promises'
 import path from 'path'
+import { mainWindow } from 'main/lib/main-window.js'
+import {
+  createApprovedFileSet,
+  isAllowedDownloadUrl,
+  isAllowedFeedUrl,
+  isBlockedOpenExtension,
+  isFilesystemRoot,
+  isPathInside,
+  isReportedPathInside,
+  isSafeCookiePair,
+  isSafeFormatId,
+  normalizeProxySettings,
+  sanitizeOutputDir,
+} from '@/lib/desktop-ipc-guard'
+
+// Directories the renderer may hand to `shell.openPath` and friends: the
+// downloads folder plus every folder the user picked through the dialog. Both
+// the path and its canonical target are kept, because a picked folder may
+// itself be a symlink. A finished download only ever adds the single file it
+// produced - never its folder - so a download request cannot widen this set.
+const approvedDirs = new Set<string>()
+// A finished download approves the single file it produced, never its folder.
+// Retention is least-recently-used (see createApprovedFileSet): opening a file
+// counts as a use, so the ones the user keeps opening do not age out while
+// older downloads do.
+const MAX_APPROVED_FILES = 200
+const approvedFiles = createApprovedFileSet(MAX_APPROVED_FILES)
+
+/**
+ * Approves `dir` for opening. The folder itself and, when it differs, the
+ * folder it resolves to are both kept, because a picked folder may be a symlink.
+ *
+ * Returns false when the folder or its canonical target is a filesystem root:
+ * approving one would make every path on the volume openable, which is never
+ * what picking a download folder means. Nothing is added in that case.
+ */
+function approveDir(dir: string): boolean {
+  const raw = dir.trim()
+  const resolved = path.resolve(dir)
+  // The raw form is checked as well: on POSIX, `path.normalize` collapses a
+  // leading `//` to `/`, which would turn `//server` into an ordinary local path
+  // before the UNC check could see it.
+  if (isFilesystemRoot(raw) || isFilesystemRoot(resolved) || isFilesystemRoot(path.normalize(raw))) {
+    return false
+  }
+  approvedDirs.add(resolved)
+  try {
+    const canonical = realpathSync(resolved)
+    if (isFilesystemRoot(canonical)) {
+      // The picked folder is a link to a root; keeping only the link would
+      // approve the root through the containment check.
+      approvedDirs.delete(resolved)
+      return false
+    }
+    approvedDirs.add(canonical)
+  } catch {
+    // Not created yet; the first download creates it.
+  }
+  return true
+}
+
+function isApprovedPath(canonical: string): boolean {
+  if (approvedFiles.has(canonical)) {
+    return true
+  }
+  for (const dir of approvedDirs) {
+    if (isPathInside(dir, canonical)) {
+      return true
+    }
+  }
+  return false
+}
+
+/**
+ * Resolves what may actually be opened. The canonical path is what containment
+ * is checked against and what `shell` is handed, so a symlink inside a download
+ * folder cannot reach a file outside it, and the name that passes the extension
+ * check is the name that gets opened.
+ */
+async function resolveOpenTarget(target: unknown): Promise<string> {
+  if (typeof target !== 'string' || !target) {
+    throw new Error('Refusing to open an empty path')
+  }
+  const info = await fs.lstat(target).catch(() => null)
+  if (!info) {
+    throw new Error('Refusing to open a path that does not exist')
+  }
+  const canonical = await fs.realpath(target)
+  if (!isApprovedPath(canonical)) {
+    throw new Error('Refusing to open a path outside the download folders')
+  }
+  if (info.isSymbolicLink()) {
+    throw new Error('Refusing to open a symbolic link')
+  }
+  return canonical
+}
+
+/**
+ * A path yt-dlp reported. The filename is rendered from the video title, so a
+ * title carrying a newline can print a second `Destination:` line: the value is
+ * only kept when it resolves inside the folder this download was given.
+ */
+async function rememberDownloadedPath(candidate: string, dir: string): Promise<void> {
+  if (!isReportedPathInside(candidate, dir)) {
+    if (candidate) {
+      console.warn('Ignoring a download path from outside the chosen folder')
+    }
+    return
+  }
+  const canonicalDir = await fs.realpath(dir).catch(() => null)
+  const canonical = await fs.realpath(candidate).catch(() => null)
+  if (!canonicalDir || !canonical || !isPathInside(canonicalDir, canonical)) {
+    console.warn('Ignoring a download path that resolves outside the chosen folder')
+    return
+  }
+  approvedFiles.add(canonical)
+}
+
+function assertDownloadUrl(url: string): string {
+  if (!isAllowedDownloadUrl(url)) {
+    throw new Error(`Blocked yt-dlp target: ${String(url).slice(0, 120)}`)
+  }
+  return url
+}
+
+function assertFormatId(formatId: string): string {
+  if (!isSafeFormatId(formatId)) {
+    throw new Error(`Blocked yt-dlp format selector: ${String(formatId).slice(0, 60)}`)
+  }
+  return formatId
+}
+
+async function resolveOutputDir(outputDir: string): Promise<string> {
+  const dir = sanitizeOutputDir(outputDir)
+  if (!dir) {
+    throw new Error('Invalid download folder')
+  }
+  let stat = await fs.stat(dir).catch(() => null)
+  if (!stat) {
+    // yt-dlp creates the output folder itself; keep doing that here so a
+    // folder typed in the settings works on the first download.
+    stat = await fs.mkdir(dir, { recursive: true }).then(
+      (created) => (created ? fs.stat(created) : fs.stat(dir)),
+      () => null,
+    )
+  }
+  if (!stat?.isDirectory()) {
+    throw new Error('The download folder is not usable')
+  }
+  return dir
+}
 
 const interfaces = {
   clearData: () => {
@@ -25,13 +177,22 @@ const interfaces = {
     session.fromPartition('').clearData({ origins: ['https://music.youtube.com', 'https://www.youtube.com'] })
   },
   fetchFeed: async (url: string) => {
+    // The renderer only ever fetches YouTube feeds and the desktop changelog;
+    // anything else would turn this into a proxy for the page (SSRF).
+    if (!isAllowedFeedUrl(url)) {
+      throw new Error(`Blocked feed request: ${String(url).slice(0, 120)}`)
+    }
+    const controller = new AbortController()
+    const timeout = setTimeout(() => controller.abort(), 10000)
     try {
-      const controller = new AbortController()
-      const timeout = setTimeout(() => controller.abort(), 10000)
       // net.fetch routes through the Electron session (default partition), so it
       // honors the configured proxy; global fetch (undici) would bypass it.
       const res = await net.fetch(url, { signal: controller.signal })
-      clearTimeout(timeout)
+      // Redirects are followed by net.fetch; make sure the final hop stayed on
+      // an allowed host before handing the body over.
+      if (res.redirected && !isAllowedFeedUrl(res.url)) {
+        throw new Error(`Blocked feed redirect: ${String(res.url).slice(0, 120)}`)
+      }
       return {
         ok: res.ok,
         status: res.status,
@@ -41,6 +202,9 @@ const interfaces = {
     } catch (e) {
       console.error(`Failed to fetch feed from ${url}:`, e)
       throw e
+    } finally {
+      // A failed request used to leave the abort timer running for 10s.
+      clearTimeout(timeout)
     }
   },
   toggleInterception,
@@ -52,12 +216,13 @@ const interfaces = {
   checkForUpdate,
   quitAndInstall,
   listFormats: async (url: string, useCookies = false): Promise<{ title: string; formats: FormatOption[] }> => {
+    const target = assertDownloadUrl(url)
     const binary = await ensureYtDlp()
     return withCookiesArgs(
       useCookies,
       (cookiesArgs) =>
         new Promise<{ title: string; formats: FormatOption[] }>((resolve, reject) => {
-          const proc = spawn(binary, [...ytDlpProxyArgs(), ...cookiesArgs, '--dump-json', '--no-playlist', url])
+          const proc = spawn(binary, [...ytDlpProxyArgs(), ...cookiesArgs, '--dump-json', '--no-playlist', target])
           // Collect raw buffers and decode once, so multi-byte characters split across
           // chunks are not corrupted.
           const stdoutChunks: Buffer[] = []
@@ -102,30 +267,45 @@ const interfaces = {
   getDownloadsPath: (): string => app.getPath('downloads'),
   consumePendingDeeplinks,
   selectFolder: async (): Promise<string | null> => {
-    const { mainWindow } = await import('main/lib/main-window.js')
     const result = await dialog.showOpenDialog(mainWindow, {
       properties: ['openDirectory', 'createDirectory'],
     })
-    return result.canceled ? null : result.filePaths[0]
+    const picked = result.canceled ? '' : result.filePaths[0] || ''
+    if (!picked) {
+      return null
+    }
+    // A drive, volume or share root is not a download folder: approving it would
+    // make every path below it openable. The dialog lets one be picked, so the
+    // refusal is explicit rather than a silent no-op.
+    if (!approveDir(picked)) {
+      throw new Error('Refusing to use a filesystem root as the download folder')
+    }
+    return picked
   },
   downloadVideo: async (url: string, formatId: string, outputDir: string, useCookies = false): Promise<void> => {
+    const target = assertDownloadUrl(url)
+    const format = assertFormatId(formatId)
+    // The output folder is deliberately not approved for opening here: a
+    // download request must not be able to widen what `openFile`/`openFolder`
+    // accept. Only the finished file is remembered, and only if it stays put.
+    const dir = await resolveOutputDir(outputDir)
     const binary = await ensureYtDlp()
     // The format id is part of the name because the modal stays open for further formats of the
     // same video: with a plain title, a second format that lands on the same extension makes
     // yt-dlp skip the download as already-downloaded and nothing new is saved.
-    const outputTemplate = `${outputDir}/%(title)s [%(format_id)s].%(ext)s`
-    const isMp3 = formatId === 'bestaudio-mp3'
-    const isOpus = formatId.startsWith('opus:')
+    const outputTemplate = path.join(dir, '%(title)s [%(format_id)s].%(ext)s')
+    const isMp3 = format === 'bestaudio-mp3'
+    const isOpus = format.startsWith('opus:')
     // Exact-format-id picks can be VP9/AV1, which do not always
     // fit in mp4 — let yt-dlp choose the container for those.
-    const isCuratedFormat = formatId.startsWith('bestvideo') || formatId.startsWith('bestaudio')
+    const isCuratedFormat = format.startsWith('bestvideo') || format.startsWith('bestaudio')
     return withCookiesArgs(useCookies, (cookiesArgs) => {
       const args = [
         ...ytDlpProxyArgs(),
         ...cookiesArgs,
-        url,
+        target,
         '-f',
-        isMp3 ? 'bestaudio/best' : isOpus ? formatId.slice('opus:'.length) : formatId,
+        isMp3 ? 'bestaudio/best' : isOpus ? format.slice('opus:'.length) : format,
         '-o',
         outputTemplate,
         '--no-playlist',
@@ -167,9 +347,16 @@ const interfaces = {
             const destMatch = line.match(/\[(?:download|ExtractAudio)\] Destination: (.+)/)
             // Re-downloading a format already on disk produces neither of the above
             const skippedMatch = line.match(/\[download\] (.+) has already been downloaded/)
-            if (mergerMatch) filePath = mergerMatch[1].trim()
-            else if (destMatch) filePath = destMatch[1].trim()
-            else if (skippedMatch) filePath = skippedMatch[1].trim()
+            const reported = mergerMatch?.[1] ?? destMatch?.[1] ?? skippedMatch?.[1]
+            if (reported) {
+              const candidate = reported.trim()
+              if (isReportedPathInside(candidate, dir)) {
+                filePath = candidate
+              } else {
+                // Forged, or simply outside: never shown, never remembered.
+                console.warn('Ignoring an unexpected download path from yt-dlp')
+              }
+            }
 
             const now = Date.now()
             if (now - lastUpdate > THROTTLE_MS) {
@@ -197,7 +384,10 @@ const interfaces = {
           })
 
           if (code === 0) {
-            resolve()
+            void rememberDownloadedPath(filePath, dir).then(
+              () => resolve(),
+              () => resolve(),
+            )
           } else {
             reject(new Error(`yt-dlp exited with code ${code}`))
           }
@@ -205,13 +395,37 @@ const interfaces = {
       })
     })
   },
-  openFolder: (filePath: string): void => {
-    shell.showItemInFolder(filePath)
+  openFolder: async (filePath: string): Promise<void> => {
+    // A download whose path yt-dlp never printed has nothing to reveal; that is
+    // not an error, and the UI does not catch one.
+    if (!filePath) {
+      return
+    }
+    shell.showItemInFolder(await resolveOpenTarget(filePath))
   },
   openFile: async (filePath: string): Promise<void> => {
-    await shell.openPath(filePath)
+    const canonical = await resolveOpenTarget(filePath)
+    // `shell.openPath` launches anything executable, so the extension of both
+    // the requested and the resolved name is checked; a download is never one.
+    if (isBlockedOpenExtension(filePath) || isBlockedOpenExtension(canonical)) {
+      throw new Error('Refusing to open an executable file')
+    }
+    const stat = await fs.stat(canonical).catch(() => null)
+    if (!stat?.isFile()) {
+      throw new Error('Refusing to open a path that is not a file')
+    }
+    const error = await shell.openPath(canonical)
+    if (error) {
+      throw new Error(error)
+    }
   },
-  setProxy: applyProxy,
+  setProxy: async (config: Parameters<typeof applyProxy>[0]) => {
+    const normalized = normalizeProxySettings(config)
+    if (!normalized) {
+      throw new Error('Invalid proxy settings')
+    }
+    await applyProxy(normalized)
+  },
   discordLogin,
   discordLogout,
   getDiscordStatus,
@@ -219,6 +433,9 @@ const interfaces = {
   setDiscordPlayback,
   setTaskbarControls,
   setCookie: async (cookie: string) => {
+    if (typeof cookie !== 'string' || cookie.length > 8192) {
+      throw new Error('Invalid cookie header')
+    }
     const ses = session.fromPartition('persist:webview')
     const items = cookie.split(';').map((x) => x.trim())
     for (const item of items) {
@@ -226,6 +443,13 @@ const interfaces = {
       if (index === -1) continue
       const name = item.slice(0, index)
       const value = item.slice(index + 1)
+
+      // Cookie names and values reach Chromium verbatim; refuse anything with
+      // control characters or a name that could carry attributes.
+      if (!isSafeCookiePair(name, value)) {
+        console.warn(`Skipping malformed cookie ${name.slice(0, 40)}`)
+        continue
+      }
 
       if (name && value) {
         const details: any = {
@@ -456,19 +680,48 @@ function buildAdvancedOptions(formats: any[], audioFormats: any[]): FormatOption
 export type MainInterface = typeof interfaces
 type MainInterfaceKey = keyof MainInterface
 
+// Only the app renderer may drive the main process. <webview> guests load
+// remote pages and, before the preload was scoped down, could reach this
+// channel too; the check keeps that door shut even if one is reopened.
+function isTrustedSender(senderId: number): boolean {
+  const win = mainWindow
+  if (!win || win.isDestroyed()) {
+    return false
+  }
+  return win.webContents.id === senderId
+}
+
+// Own properties only: `interfaces['constructor']` and friends come from
+// Object.prototype and would otherwise be dispatched and called.
+function isMainMethod(name: unknown): name is MainInterfaceKey {
+  return typeof name === 'string' && Object.hasOwn(interfaces, name)
+}
+
 function setupChannel() {
-  ipcMain.handle(MAIN_CHANNEL, (_, name: string, ...args) => {
-    console.log(MAIN_CHANNEL, name, JSON.stringify(args).slice(0, 100))
-    const fn = interfaces[name as MainInterfaceKey]
-    if (!fn) {
-      console.error(`${fn} unimplemented`)
-      return
+  ipcMain.handle(MAIN_CHANNEL, (event, name: string, ...args) => {
+    if (!isTrustedSender(event.sender.id)) {
+      console.error(`Blocked ${MAIN_CHANNEL} call from sender ${event.sender.id}`)
+      throw new Error('Blocked IPC from an untrusted sender')
     }
-    // @ts-expect-error ??
+    // Argument values are not logged: some of them are cookies and proxy
+    // credentials.
+    console.log(MAIN_CHANNEL, name)
+    if (!isMainMethod(name)) {
+      throw new Error(`Unknown main channel method: ${String(name)}`)
+    }
+    const fn = interfaces[name]
+    // @ts-expect-error Dynamic IPC dispatch narrows at runtime.
     return fn(...args)
   })
 }
 
 export function initMainChannel() {
+  // The default download folder is always openable, whether or not it was
+  // picked through the dialog. It is refused only in the pathological case
+  // where the OS reports a root as the Downloads folder.
+  const downloads = app.getPath('downloads')
+  if (!approveDir(downloads)) {
+    console.warn(`Not approving the downloads folder as openable: ${downloads}`)
+  }
   setupChannel()
 }
